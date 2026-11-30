@@ -1,12 +1,6 @@
-"""Підготовка даних для ML-задач (Severity / Duration_Minutes): інженерія ознак, кодування, оцінка зв'язку."""
 import math
 
-import numpy as np
-import pandas as pd
 from pyspark.sql import Column, DataFrame, Window, functions as F
-from scipy.stats.contingency import association
-from sklearn.feature_selection import f_classif
-from sklearn.preprocessing import TargetEncoder
 
 ROAD_BOOL = ["Amenity", "Bump", "Crossing", "Give_Way", "Junction", "No_Exit", "Railway",
              "Roundabout", "Station", "Stop", "Traffic_Calming", "Traffic_Signal"]
@@ -14,9 +8,6 @@ ROAD_BOOL = ["Amenity", "Bump", "Crossing", "Give_Way", "Junction", "No_Exit", "
 WEATHER_NUM = ["Temperature(F)", "Humidity(%)", "Pressure(in)", "Visibility(mi)", "Wind_Speed(mph)", "Precipitation(in)"]
 TWILIGHT = ["Sunrise_Sunset", "Civil_Twilight", "Nautical_Twilight", "Astronomical_Twilight"]
 
-# Ключові слова з Description. Опис складається разом із записом про ДТП і прямо описує
-# вплив на рух (перекриття, блокування смуг), тобто фактично дублює ціль — використовуємо
-# лише для діагностики витоку, а не як робочі ознаки.
 DESC_PATTERNS = {
     "Desc_Closed": r"clos(ed|ure)",
     "Desc_Blocked": r"block",
@@ -52,7 +43,6 @@ def weather_group(c: Column) -> Column:
 
 
 def street_type(c: Column) -> Column:
-    """Тип дороги за назвою вулиці: магістралі суттєво відрізняються від локальних вулиць."""
     s = F.lower(F.trim(c))
     return (F.when(s.isNull() | (s == ""), "Unknown")
              .when(s.rlike(r"^i-|^i \d|interstate|\bi-\d"), "Interstate")
@@ -68,13 +58,6 @@ def street_type(c: Column) -> Column:
 
 
 def raw_extras(raw_df: DataFrame) -> DataFrame:
-    """Колонки з сирих даних, яких немає після select_features / handle_missing_values.
-
-    * Source, тип і нормалізована назва вулиці;
-    * прапорці ключових слів Description (лише для перевірки витоку);
-    * Missing_* — чи було значення невідоме в сирих даних (handle_missing_values заповнює погоду
-      медіаною / "Unknown", а select_features перетворює невідомі twilight-значення на «ніч»).
-    """
     desc = F.lower(F.coalesce(F.col("Description"), F.lit("")))
     cols = [
         F.col("ID"),
@@ -84,7 +67,7 @@ def raw_extras(raw_df: DataFrame) -> DataFrame:
     ]
     cols += [desc.rlike(p).cast("int").alias(name) for name, p in DESC_PATTERNS.items()]
     direction = F.regexp_extract(desc, r"(northbound|southbound|eastbound|westbound|\bnb\b|\bsb\b|\beb\b|\bwb\b)", 1)
-    cols.append(F.upper(F.substring(direction, 1, 1)).alias("Desc_Direction"))   # N / S / E / W або ""
+    cols.append(F.upper(F.substring(direction, 1, 1)).alias("Desc_Direction"))
     cols += [F.col(c).isNull().cast("int").alias(f"Missing_{c}") for c in WEATHER_NUM]
     cols += [
         (F.col("Weather_Condition").isNull() | (F.trim(F.col("Weather_Condition")) == "")).cast("int")
@@ -100,18 +83,15 @@ def engineer_features(df: DataFrame) -> DataFrame:
     two_pi = 2 * math.pi
     is_weekend = F.col("DayOfWeek").isin(1, 7)
     df = (df
-          # день тижня — циклічно (неділя поруч із понеділком)
           .withColumn("DoW_sin", F.sin(two_pi * (F.col("DayOfWeek") - 1) / 7))
           .withColumn("DoW_cos", F.cos(two_pi * (F.col("DayOfWeek") - 1) / 7))
           .withColumn("Wind_Dir", normalize_wind_direction(F.col("Wind_Direction")))
           .withColumn("Weather_Group", weather_group(F.col("Weather_Condition")))
           .withColumn("Is_Windy", F.lower(F.col("Weather_Condition")).contains("windy").cast("int"))
           .withColumn("Light_Level", F.col("Light_Level").cast("double"))
-          # нелінійні ефекти часу: година окремо для буднів і вихідних, місяць як категорія
           .withColumn("HourType", F.concat(F.lpad(F.col("Hour").cast("string"), 2, "0"),
                                            F.when(is_weekend, F.lit("_we")).otherwise(F.lit("_wd"))))
           .withColumn("Month_cat", F.lpad(F.col("Month").cast("string"), 2, "0"))
-          # джерело даних × рік: методика фіксації Severity і End_Time змінювалась у часі
           .withColumn("Source_Year", F.concat_ws("_", F.col("Source"), F.col("Year").cast("string")))
           .withColumn("Key_Street", F.concat_ws("|", F.col("State"), F.col("Street_Norm")))
           .withColumn("Key_City", F.concat_ws("|", F.col("State"), F.col("City")))
@@ -124,18 +104,10 @@ def engineer_features(df: DataFrame) -> DataFrame:
 
 
 def incident_group() -> Column:
-    """Ключ групи «місце + день»: записи однієї ДТП від різних джерел потрапляють в одну групу."""
     return F.xxhash64(F.round("Start_Lat", 3), F.round("Start_Lng", 3), F.to_date("Start_Time"))
 
 
 def snapshot_groups(df: DataFrame, minutes: int = 15) -> DataFrame:
-    """Позначає «знімки» однієї події: записи одного джерела в тому самому місці (координати до 0.0001° ≈ 11 м),
-    на тій самій вулиці і в тому самому напрямку руху (з опису), що починаються з паузою ≤ minutes одна від одної.
-
-    Збирач датасету багато разів опитував API трафіку і зберігав кожну зміну події (час завершення, тяжкість,
-    опис) як новий запис з новим ID. Додає колонки: Snapshot_Group (ідентифікатор групи), Snapshot_Size,
-    Snapshot_Severities (скільки різних значень Severity у групі).
-    """
     ts = F.unix_timestamp("Start_Time")
     keys = [F.col("Source"), F.round("Start_Lat", 4), F.round("Start_Lng", 4), F.col("Street_Norm"), F.col("Desc_Direction")]
     w = Window.partitionBy(*keys).orderBy(ts, "ID")
@@ -150,7 +122,6 @@ def snapshot_groups(df: DataFrame, minutes: int = 15) -> DataFrame:
 
 
 def is_placeholder_duration(c: Column, value: float = 360.0, tol: float = 0.05) -> Column:
-    """Тривалість-заглушка (6 год за замовчуванням у Source1), включно з 359.98 / 360.02 через секунди."""
     return F.abs(c - F.lit(value)) <= F.lit(tol)
 
 
@@ -162,78 +133,117 @@ def clip_and_log(df: DataFrame, bounds: dict, log_cols) -> DataFrame:
     return df
 
 
-# --------------------------------------------------------------------------- кодування високо-кардинальних ключів
-def encode_locations(frames: dict, keys: dict, smoothing: float, fold_col: str = "fold") -> dict:
-    """Target- і частотне кодування ключів місця (вулиця, місто, округ, індекс): sklearn.preprocessing.TargetEncoder.
+_NULL = "\u0000null"
 
-    frames: {"train" | "valid" | "test": pandas.DataFrame з колонками ID, ключі, Severity, t_logdur; у train — ще fold}.
-    Повертає {вибірка: DataFrame(ID, TE_*, Cnt_*)}:
-    * TE_<назва>_t_sev{1,3,4} — згладжена частка класу Severity на ключі (target_type="multiclass"; частку класу 2
-      відкинуто — частки в сумі дають 1, тобто вона лінійно залежна від інших);
-    * TE_<назва>_t_logdur — згладжене середнє log1p(тривалості) (target_type="continuous"; лише рядки з якісною
-      тривалістю, t_logdur не null);
-    * Cnt_<назва> — log1p(кількість ІНШИХ train-записів з тим самим ключем).
-    Train кодується out-of-fold по групових фолдах: для фолду k — енкодер, навчений на інших фолдах (запис не бачить
-    власної цілі). Вбудований cv у TargetEncoder ділить дані випадково, тому фолди задаємо самі.
-    Valid / test — енкодер, навчений на всьому train; невідомий ключ → загальне середнє.
-    """
-    names, cols = list(keys), list(keys.values())
-    train = frames["train"]
-    out = {s: pd.DataFrame({"ID": f["ID"].to_numpy()}) for s, f in frames.items()}
 
-    for target, kind in [("Severity", "multiclass"), ("t_logdur", "continuous")]:
-        known = train[target].notna().to_numpy()
+def _col(name: str) -> Column:
+    return F.col(f"`{name}`")
 
-        def fit(rows):
-            return TargetEncoder(target_type=kind, smooth=smoothing).fit(train.loc[rows, cols], train.loc[rows, target])
 
-        encoded = {"train": None}
-        for k in np.unique(train[fold_col]):
-            in_fold = (train[fold_col] == k).to_numpy()
-            part = fit(known & ~in_fold).transform(train.loc[in_fold, cols])
-            if encoded["train"] is None:
-                encoded["train"] = np.empty((len(train), part.shape[1]))
-            encoded["train"][in_fold] = part
-        full = fit(known)
-        for s, f in frames.items():
-            if s != "train":
-                encoded[s] = full.transform(f[cols])
+def _as_category(df: DataFrame, name: str) -> Column:
+    c = _col(name)
+    if dict(df.dtypes)[name] in ("double", "float"):
+        c = F.when(~F.isnan(c), c)
+    return c.cast("string")
 
-        if kind == "multiclass":
-            classes = list(full.classes_)
-            col_names = [f"TE_{n}_t_sev{c}" if c != 2 else None for n in names for c in classes]
-        else:
-            col_names = [f"TE_{n}_t_logdur" for n in names]
-        for s, arr in encoded.items():
-            for j, name in enumerate(col_names):
-                if name is not None:
-                    out[s][name] = arr[:, j]
 
+def encode_locations(splits: dict, keys: dict, smoothing: float, fold_col: str = "fold"):
+    train = splits["train"]
+    classes = sorted(int(r[0]) for r in train.select("Severity").distinct().collect() if r[0] is not None)
+    sev_targets = [f"t_sev{c}" for c in classes if c != 2]
+    targets = {f"t_sev{c}": ((F.col("Severity") == c).cast("double"), F.col("Severity").isNotNull())
+               for c in classes if c != 2}
+    targets["t_logdur"] = (F.col("t_logdur").cast("double"), F.col("t_logdur").isNotNull())
+
+    aggs = [F.count(F.lit(1)).cast("double").alias("_n_all")]
+    for t, (value, known) in targets.items():
+        aggs += [F.sum(known.cast("double")).alias(f"_n_{t}"),
+                 F.sum(F.when(known, value).otherwise(F.lit(0.0))).alias(f"_s_{t}")]
+    stat_cols = ["_n_all"] + [c for t in targets for c in (f"_n_{t}", f"_s_{t}")]
+
+    per_fold = {r[fold_col]: r.asDict() for r in train.groupBy(fold_col).agg(*aggs).collect()}
+    total = {c: sum(r[c] for r in per_fold.values()) for c in stat_cols}
+    prior = {t: total[f"_s_{t}"] / total[f"_n_{t}"] for t in targets}
+    oof_prior = {}
+    for t in targets:
+        expr = None
+        for k, r in per_fold.items():
+            value = F.lit((total[f"_s_{t}"] - r[f"_s_{t}"]) / (total[f"_n_{t}"] - r[f"_n_{t}"]))
+            expr = F.when(F.col(fold_col) == k, value) if expr is None else expr.when(F.col(fold_col) == k, value)
+        oof_prior[t] = expr
+
+    def smooth(s: Column, n: Column, mean: Column) -> Column:
+        return (s + F.lit(smoothing) * mean) / (n + F.lit(smoothing))
+
+    names = list(keys)
+    te_cols = [f"TE_{n}_{t}" for n in names for t in sev_targets] + [f"TE_{n}_t_logdur" for n in names]
+    cnt_cols = [f"Cnt_{n}" for n in names]
+    out = dict(splits)
     for name, col in keys.items():
-        counts = train[col].value_counts()
-        for s, f in frames.items():
-            n = f[col].map(counts).fillna(0).to_numpy()
-            out[s][f"Cnt_{name}"] = np.log1p(n - 1 if s == "train" else n)
-    return out
+        k = f"_key_{name}"
+        key = F.coalesce(F.col(col).cast("string"), F.lit(_NULL))
+        by_fold = train.groupBy(key.alias(k), F.col(fold_col)).agg(*aggs)
+        by_key = by_fold.groupBy(k).agg(*[F.sum(c).alias(c) for c in stat_cols])
+
+        tot = by_key.select(k, *[F.col(c).alias(c + "_tot") for c in stat_cols])
+        oof = by_fold.join(tot, k).select(
+            k, fold_col,
+            *[smooth(F.col(f"_s_{t}_tot") - F.col(f"_s_{t}"), F.col(f"_n_{t}_tot") - F.col(f"_n_{t}"), oof_prior[t])
+              .alias(f"TE_{name}_{t}") for t in targets],
+            F.log1p(F.col("_n_all_tot") - 1).alias(f"Cnt_{name}"))
+        out["train"] = out["train"].withColumn(k, key).join(oof, [k, fold_col], "left").drop(k)
+
+        full = by_key.select(k, *[smooth(F.col(f"_s_{t}"), F.col(f"_n_{t}"), F.lit(prior[t])).alias(f"TE_{name}_{t}")
+                                  for t in targets],
+                             F.log1p(F.col("_n_all")).alias(f"Cnt_{name}"))
+        fill = {**{f"TE_{name}_{t}": prior[t] for t in targets}, f"Cnt_{name}": 0.0}
+        for s in out:
+            if s != "train":
+                out[s] = out[s].withColumn(k, key).join(full, k, "left").drop(k).fillna(fill)
+
+    out = {s: d.select(*[_col(c) for c in splits[s].columns], *te_cols, *cnt_cols) for s, d in out.items()}
+    return out, te_cols, cnt_cols
 
 
-# --------------------------------------------------------------------------- зв'язок ознак із ціллю
-def cramers_v(x: pd.Series, y: pd.Series) -> float:
-    """Cramér's V двох категоріальних ознак: pandas.crosstab + scipy.stats.contingency.association."""
-    ct = pd.crosstab(x, y)
-    if min(ct.shape) < 2:
-        return 0.0
-    return float(association(ct.to_numpy(), method="cramer"))
+def cramers_v(df: DataFrame, pairs: dict) -> dict:
+    long = (df.select(F.explode(F.array(*[
+                F.struct(F.lit(name).alias("f"), _as_category(df, x).alias("x"), _as_category(df, y).alias("y"))
+                for name, (x, y) in pairs.items()])).alias("p"))
+              .select("p.f", "p.x", "p.y").dropna())
+    cells = long.groupBy("f", "x", "y").agg(F.count(F.lit(1)).cast("double").alias("o"))
+    stats = (cells.withColumn("r", F.sum("o").over(Window.partitionBy("f", "x")))
+                  .withColumn("c", F.sum("o").over(Window.partitionBy("f", "y")))
+                  .groupBy("f").agg(F.sum(F.col("o") * F.col("o") / (F.col("r") * F.col("c"))).alias("s"),
+                                    F.countDistinct("x").alias("kx"), F.countDistinct("y").alias("ky"))
+                  .collect())
+    result = {name: 0.0 for name in pairs}
+    for row in stats:
+        k = min(row["kx"], row["ky"]) - 1
+        if k >= 1:
+            result[row["f"]] = math.sqrt(max(row["s"] - 1.0, 0.0) / k)
+    return result
 
 
-def eta(groups: pd.Series, y: pd.Series) -> float:
-    """Кореляційне відношення η числової y за групами: однофакторний ANOVA (sklearn.feature_selection.f_classif),
-    η² = F·df₁ / (F·df₁ + df₂), df₁ = k − 1, df₂ = n − k."""
-    k, n = groups.nunique(), len(groups)
-    if k < 2:
-        return 0.0
-    f_value = f_classif(y.to_numpy().reshape(-1, 1), groups.astype(str).to_numpy())[0][0]
-    if not np.isfinite(f_value):
-        return 0.0
-    df1, df2 = k - 1, n - k
-    return float(np.sqrt(f_value * df1 / (f_value * df1 + df2)))
+def eta(df: DataFrame, groups: dict, target: str) -> dict:
+    y = _col(target).cast("double")
+    base = df.filter(y.isNotNull() & ~F.isnan(y))
+    mean = base.agg(F.avg(y)).first()[0]
+    if mean is None:
+        return {name: 0.0 for name in groups}
+    long = (base.select((y - F.lit(mean)).alias("y"), F.explode(F.array(*[
+                F.struct(F.lit(name).alias("f"), F.coalesce(_col(c).cast("string"), F.lit(_NULL)).alias("g"))
+                for name, c in groups.items()])).alias("p"))
+                .select("p.f", "p.g", "y"))
+    stats = (long.groupBy("f", "g").agg(F.count(F.lit(1)).cast("double").alias("n"), F.sum("y").alias("s"),
+                                        F.sum(F.col("y") * F.col("y")).alias("q"))
+                 .groupBy("f").agg(F.sum("n").alias("n"), F.sum("s").alias("s"), F.sum("q").alias("q"),
+                                   F.sum(F.col("s") * F.col("s") / F.col("n")).alias("b"),
+                                   F.count(F.lit(1)).alias("k"))
+                 .collect())
+    result = {name: 0.0 for name in groups}
+    for row in stats:
+        ss_total = row["q"] - row["s"] ** 2 / row["n"]
+        ss_between = row["b"] - row["s"] ** 2 / row["n"]
+        if row["k"] >= 2 and ss_total > 0:
+            result[row["f"]] = math.sqrt(min(max(ss_between / ss_total, 0.0), 1.0))
+    return result
